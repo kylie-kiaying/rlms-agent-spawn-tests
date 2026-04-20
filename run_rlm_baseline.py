@@ -1,20 +1,14 @@
 """
 RLM Baseline runner.
 
-Runs the RLM scaffold on test cases and logs full results.
-This is your CONTROL condition — everything Darryl's agent spawning
-gets compared against.
+Usage:
+  python run_rlm_baseline.py                                        # NUMERIC, 10 samples
+  python run_rlm_baseline.py --types ANSWER_TYPE.COMPARISON --n 10
+  python run_rlm_baseline.py --types ANSWER_TYPE.TEMPORAL --n 10
+  python run_rlm_baseline.py --types ANSWER_TYPE.NUMERIC ANSWER_TYPE.COMPARISON --n 20
+  python run_rlm_baseline.py --dataset hard --n 10
 
-Key fixes:
-  - DATASET_TO_USE="hard" by default (the new hard synthetic tasks)
-  - Verbose eval output: shows extracted vs gold AND the raw model response
-  - Index JSONL includes full model response for post-hoc debugging
-  - SYNTH prompt kept exactly as it was (Sonnet was getting 100% with it)
-  - HARD prompt uses regex-based Python patterns that actually work
-
-To diagnose why synth scores dropped, set DATASET_TO_USE="synth" and
-check the printed "Model output" — if it's truncated or format-changed
-that's your bug.
+Logs saved per task type: ./logs/rlm_baseline_synth_numeric/index.jsonl etc.
 """
 
 import os
@@ -38,109 +32,151 @@ from shared.evaluator import evaluate_oolong_response
 load_dotenv(find_dotenv(), override=True)
 
 # ---------------------------------------------------------------------------
-# Config — edit these or use CLI args
+# Config
 # ---------------------------------------------------------------------------
 
 MODEL_NAME     = "claude-sonnet-4-6"
 NUM_QUERIES    = 10
-DATASET_TO_USE = "synth"  # use "hard" only for agent spawning benchmark   # "synth" or "hard"
+DATASET_TO_USE = "synth"
 
 # ---------------------------------------------------------------------------
-# System prompts
+# System prompts — one per task type
 # ---------------------------------------------------------------------------
 
-# For oolong-synth: context.count() is the exact right strategy
-SYNTH_PROMPT = RLM_SYSTEM_PROMPT + """
-CRITICAL OVERRIDE FOR COUNTING TASKS:
-When the task asks "how many data points are classified as label X", you MUST:
-1. Use Python string counting in the REPL: context.count('|| Label: X ')
-   (note the space after X — this prevents partial matches)
-   This is exact and deterministic. Do NOT use llm_query() or rlm_query() for counting.
+# NUMERIC: counting tasks — context.count() is the right approach
+NUMERIC_PROMPT = RLM_SYSTEM_PROMPT + """
+CRITICAL INSTRUCTIONS FOR COUNTING TASKS:
+The context contains data points in the format: || Label: X ||
+To count how many are labelled X, use Python in the REPL:
 
-Example:
-  ```repl
-  count = context.count('|| Label: abbreviation ')
-  print(count)
-  ```
-  Then call FINAL(count).
+```repl
+count = context.count('|| Label: abbreviation ')
+print(count)
+```
+Then call FINAL(count).
 
-Python counting is always exact. llm_query() counting is UNRELIABLE. Use Python.
+Do NOT use llm_query() or rlm_query() for counting — they hallucinate numbers.
+Python string counting is always exact.
 """
 
-# For hard synthetic tasks — modelled on the old working prompt
+# COMPARISON: two labels, which is more/less common
+COMPARISON_PROMPT = RLM_SYSTEM_PROMPT + """
+CRITICAL INSTRUCTIONS FOR COMPARISON TASKS:
+The context contains data points in the format: || Label: X ||
+To compare which label is more common, count both using Python in the REPL:
+
+```repl
+count_a = context.count('|| Label: LabelA ')
+count_b = context.count('|| Label: LabelB ')
+print(f"LabelA: {count_a}, LabelB: {count_b}")
+if count_a > count_b:
+    print("LabelA is more common than LabelB")
+elif count_b > count_a:
+    print("LabelB is more common than LabelA")
+else:
+    print("same frequency")
+```
+Then call FINAL() with the result ("more common than", "less common than", or "same frequency").
+
+Do NOT guess. Count with Python, then compare.
+"""
+
+# TEMPORAL: date-based questions — need to parse timestamps in the context
+TEMPORAL_PROMPT = RLM_SYSTEM_PROMPT + """
+CRITICAL INSTRUCTIONS FOR TEMPORAL TASKS:
+The context contains data points with timestamps or date fields.
+To answer temporal questions, use Python to filter by date in the REPL.
+
+Example — finding which month a label was most common:
+```repl
+import re
+# Extract date and label from each line
+entries = re.findall(r'Date: (\S+ \d+, \d+).*?Label: (\w+)', context)
+print(entries[:5])  # inspect the format first
+```
+
+Then filter, count, and compare as needed. Call FINAL() with the exact answer
+(e.g. FINAL("January 2021") or FINAL("before")).
+
+Do NOT guess dates. Use Python to find the answer from the data.
+"""
+
+# HARD synthetic tasks
 HARD_PROMPT = RLM_SYSTEM_PROMPT + (
     "\n\nCRITICAL OVERRIDE FOR ALL COUNTING TASKS:\n"
-    "The document contains structured records in this exact format:\n"
+    "The document contains structured records:\n"
     "  || Record: 000001 || Label: science || Source: Reuters || Score: 0.72 || Text: ... ||\n\n"
-    "You MUST use Python in the REPL. NEVER guess. NEVER use llm_query() for counting.\n\n"
-    "TYPE 1 — single label count:\n"
-    "```repl\n"
-    "count = context.count('|| Label: science ')\n"
-    "print(count)\n"
-    "```\n"
-    "Then FINAL(count).\n\n"
-    "TYPE 2 — label AND source:\n"
-    "```repl\n"
-    "import re\n"
-    + r"rows = re.findall(r'\|\| Label: (\S+) \|\| Source: (\S+)', context)" + "\n"
-    "count = sum(1 for label, source in rows if label == 'science' and source == 'Reuters')\n"
-    "print(count)\n"
-    "```\n"
-    "Then FINAL(count).\n\n"
-    "TYPE 3 — label AND score threshold:\n"
-    "```repl\n"
-    "import re\n"
-    + r"rows = re.findall(r'\|\| Label: (\S+) \|\| Source: \S+ \|\| Score: ([0-9.]+)', context)" + "\n"
-    "count = sum(1 for label, score in rows if label == 'science' and float(score) > 0.5)\n"
-    "print(count)\n"
-    "```\n"
-    "Then FINAL(count).\n\n"
-    "TYPE 4 — label in ID range:\n"
-    "```repl\n"
-    "import re\n"
-    + r"rows = re.findall(r'\|\| Record: (\d+) \|\| Label: (\S+)', context)" + "\n"
-    "lo = sum(1 for rid, label in rows if label == 'science' and int(rid) < 250)\n"
-    "hi = sum(1 for rid, label in rows if label == 'science' and int(rid) >= 250)\n"
-    "print(lo - hi)\n"
-    "```\n"
-    "Then FINAL(lo - hi).\n\n"
-    "TYPE 5 — sum across multiple labels:\n"
-    "```repl\n"
-    "count_a = context.count('|| Label: science ')\n"
-    "count_b = context.count('|| Label: sports ')\n"
-    "count_c = context.count('|| Label: health ')\n"
-    "total = count_a + count_b + count_c\n"
-    "print(total)\n"
-    "```\n"
-    "Then FINAL(total).\n\n"
-    "Pick the right pattern, run it in the REPL, and FINAL() with the printed result.\n"
+    "You MUST use Python in the REPL. NEVER guess. NEVER use llm_query().\n\n"
+    "Single label: context.count('|| Label: science ')\n"
+    "Label + source: re.findall(r'\\|\\| Label: (\\S+) \\|\\| Source: (\\S+)', context)\n"
+    "Label + score:  re.findall(r'\\|\\| Label: (\\S+) \\|\\| Source: \\S+ \\|\\| Score: ([0-9.]+)', context)\n"
+    "Label + ID range: re.findall(r'\\|\\| Record: (\\d+) \\|\\| Label: (\\S+)', context)\n\n"
+    "Run in REPL, print result, call FINAL(result).\n"
 )
+
+
+def _get_prompt(dataset_type: str, answer_types: list | None) -> str:
+    """Pick the right system prompt based on what task types we're running."""
+    if dataset_type == "hard":
+        return HARD_PROMPT
+    if answer_types and len(answer_types) == 1:
+        t = answer_types[0]
+        if "COMPARISON" in t:
+            return COMPARISON_PROMPT
+        if "TEMPORAL" in t:
+            return TEMPORAL_PROMPT
+    # Default / NUMERIC / mixed
+    return NUMERIC_PROMPT
+
+
+def _log_dir(dataset_type: str, answer_types: list | None) -> str:
+    """Separate log dir per condition so runs don't overwrite each other."""
+    if dataset_type == "hard":
+        return "./logs/rlm_baseline_hard"
+    if answer_types:
+        # e.g. "ANSWER_TYPE.COMPARISON" → "comparison"
+        suffix = "_".join(t.replace("ANSWER_TYPE.", "").lower() for t in sorted(answer_types))
+    else:
+        suffix = "numeric"
+    return f"./logs/rlm_baseline_synth_{suffix}"
+
 
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
-def run_rlm(dataset_type: str = DATASET_TO_USE, num_queries: int = NUM_QUERIES, task_group: str | None = None, answer_types: list | None = None):
+def run_rlm(
+    dataset_type: str = DATASET_TO_USE,
+    num_queries: int = NUM_QUERIES,
+    task_group: str | None = None,
+    answer_types: list | None = None,
+):
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
         raise ValueError("Set ANTHROPIC_API_KEY in your .env file")
 
-    log_dir    = f"./logs/rlm_baseline_{dataset_type}"
+    log_dir    = _log_dir(dataset_type, answer_types)
     index_path = os.path.join(log_dir, "index.jsonl")
     os.makedirs(log_dir, exist_ok=True)
 
-    prompt  = SYNTH_PROMPT if dataset_type == "synth" else HARD_PROMPT
-    samples = load_test_cases(dataset_type=dataset_type, num_samples=num_queries, task_group=task_group, answer_types=answer_types)
+    prompt  = _get_prompt(dataset_type, answer_types)
+    samples = load_test_cases(
+        dataset_type=dataset_type,
+        num_samples=num_queries,
+        task_group=task_group,
+        answer_types=answer_types,
+    )
 
+    types_label = ", ".join(answer_types) if answer_types else "ANSWER_TYPE.NUMERIC"
     print(f"\n{'='*65}")
-    print(f"RLM Baseline  |  dataset={dataset_type}  |  model={MODEL_NAME}  |  n={num_queries}")
+    print(f"RLM Baseline  |  {types_label}  |  model={MODEL_NAME}  |  n={num_queries}")
+    print(f"Logs → {log_dir}")
     print(f"{'='*65}")
 
     scores = []
     for i, sample in enumerate(samples):
-        print(f"\n[{i+1}/{num_queries}]  ({sample.get('task_type', '?')} | "
-              f"{sample.get('num_records', '?')} records | "
-              f"{sample.get('context_length', len(sample['context'])):,} chars)")
+        ctx_len = sample.get("context_len", len(sample["context"]))
+        print(f"\n[{i+1}/{num_queries}]  ({sample.get('task_type', '?')} | {ctx_len:,} chars)")
         print(f"  Q: {sample['question'][:90]}...")
 
         logger = RLMLogger(log_dir=log_dir, file_name=f"sample_{i:03d}")
@@ -150,7 +186,7 @@ def run_rlm(dataset_type: str = DATASET_TO_USE, num_queries: int = NUM_QUERIES, 
             logger=logger,
             custom_system_prompt=prompt,
             max_iterations=10,
-            verbose=True,    # shows REPL trace — set False to reduce output
+            verbose=False,  # set True to see full REPL trace
         )
 
         t0 = time.perf_counter()
@@ -166,13 +202,9 @@ def run_rlm(dataset_type: str = DATASET_TO_USE, num_queries: int = NUM_QUERIES, 
         eval_out = evaluate_oolong_response(response, sample["answer"])
         scores.append(eval_out["score"])
 
-        # Show subcall count — 0 means model used REPL only (good for counting tasks)
-        num_subcalls = getattr(result, "num_subcalls", "?")
-        num_iterations = getattr(result, "num_iterations", "?")
-        print(f"  Iterations: {num_iterations}  Subcalls: {num_subcalls}")
         print(f"  Raw output:  {response.strip()[:120]!r}")
         print(f"  Extracted:   '{eval_out['extracted']}' | Gold: '{sample['answer']}' "
-              f"| Score: {eval_out['score']}  ({eval_out['reason']})")
+              f"| Score: {eval_out['score']}  [{eval_out['mode']}] ({eval_out['reason']})")
         print(f"  Time: {elapsed:.1f}s  Cost: ${cost:.4f}")
 
         with open(index_path, "a") as f:
@@ -180,16 +212,18 @@ def run_rlm(dataset_type: str = DATASET_TO_USE, num_queries: int = NUM_QUERIES, 
                 "sample_index":   i,
                 "question":       sample["question"],
                 "gold_answer":    sample["answer"],
-                "model_response": response,          # full response for debugging
+                "model_response": response,
                 "extracted":      eval_out["extracted"],
                 "score":          eval_out["score"],
                 "correct":        eval_out["correct"],
+                "eval_mode":      eval_out["mode"],
                 "eval_reason":    eval_out["reason"],
                 "elapsed_s":      elapsed,
                 "cost_usd":       cost,
                 "task_type":      sample.get("task_type", ""),
-                "num_records":    sample.get("num_records", ""),
                 "dataset":        sample.get("dataset", dataset_type),
+                "model":          MODEL_NAME,
+                "condition":      "rlm",
             }, f)
             f.write("\n")
 
@@ -202,13 +236,13 @@ def run_rlm(dataset_type: str = DATASET_TO_USE, num_queries: int = NUM_QUERIES, 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", choices=["synth", "hard"], default=DATASET_TO_USE)
-    parser.add_argument("--n", type=int, default=NUM_QUERIES, help="Number of samples")
-    parser.add_argument("--model", default=MODEL_NAME)
-    parser.add_argument("--types", nargs="+", default=None,
-        help="answer_types to load e.g. --types ANSWER_TYPE.NUMERIC ANSWER_TYPE.TEMPORAL")
-    parser.add_argument("--group", default=None,
-        help="(synth only) filter by task group, e.g. 'trec_coarse'. "
-             "Run once to see available groups printed at load time.")
+    parser.add_argument("--n",      type=int, default=NUM_QUERIES)
+    parser.add_argument("--model",  default=MODEL_NAME)
+    parser.add_argument("--types",  nargs="+", default=None,
+        help="e.g. --types ANSWER_TYPE.NUMERIC   or   --types ANSWER_TYPE.TEMPORAL")
+    parser.add_argument("--group",  default=None,
+        help="filter by task group e.g. 'trec_coarse'")
     args = parser.parse_args()
     MODEL_NAME = args.model
-    run_rlm(dataset_type=args.dataset, num_queries=args.n, task_group=args.group, answer_types=args.types)
+    run_rlm(dataset_type=args.dataset, num_queries=args.n,
+            task_group=args.group, answer_types=args.types)

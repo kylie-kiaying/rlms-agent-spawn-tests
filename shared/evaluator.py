@@ -1,13 +1,11 @@
 """
 Evaluator for oolong-synth tasks.
 
-Handles two answer types:
-  NUMERIC    — exact integer match. Gold stored as '[19]', model outputs '19' or 'FINAL(19)'.
-  COMPARISON — phrase match. Gold stored as "['less common than']",
-               model outputs natural language containing the phrase.
-
-The evaluate_oolong_response() function auto-detects which mode to use
-based on the gold answer format.
+Handles four answer types, auto-detected from gold format:
+  NUMERIC    — exact integer. Gold: '[19]' or '19'
+  COMPARISON — phrase match. Gold: "['less common than']"
+  TEMPORAL   — exact date string. Gold: "['January 2021']" or "['2021-03']"
+  LABEL      — exact string match. Gold: "['abbreviation']" or "['correct']"
 """
 
 from __future__ import annotations
@@ -15,22 +13,29 @@ import re
 
 
 # ---------------------------------------------------------------------------
-# NUMERIC extraction
+# Gold parsing helper
+# ---------------------------------------------------------------------------
+
+def _unwrap_gold(gold: str) -> str:
+    """Strip list/quote wrapping from gold: "['less common than']" → "less common than"."""
+    g = gold.strip()
+    if g.startswith("[") and g.endswith("]"):
+        g = g[1:-1].strip()
+    g = g.strip("'\" ")
+    return g.strip()
+
+
+# ---------------------------------------------------------------------------
+# NUMERIC
 # ---------------------------------------------------------------------------
 
 _INT_PATTERNS = [
-    # FINAL(42) — highest confidence
-    (re.compile(r"\bFINAL\(\s*(-?\d+)\s*\)", re.IGNORECASE), "FINAL() call"),
-    # FINAL(Answer: 42) or FINAL(count: 42)
-    (re.compile(r"\bFINAL\([^)]*?(-?\d+)\s*\)", re.IGNORECASE), "FINAL() with phrase"),
-    # "Answer: 42" or "Answer is 42"
-    (re.compile(r"\bAnswer\s*(?::|is)\s*(-?\d+)\b", re.IGNORECASE), "Answer: phrase"),
-    # "result/count/total/sum: 42"
+    (re.compile(r"\bFINAL\(\s*(-?\d+)\s*\)", re.IGNORECASE),           "FINAL() call"),
+    (re.compile(r"\bFINAL\([^)]*?(-?\d+)\s*\)", re.IGNORECASE),        "FINAL() with phrase"),
+    (re.compile(r"\bAnswer\s*(?::|is)\s*(-?\d+)\b", re.IGNORECASE),    "Answer: phrase"),
     (re.compile(r"\b(?:result|count|total|sum)\s*(?:is|:|=)\s*(-?\d+)\b", re.IGNORECASE), "answer phrase"),
-    # "= 42" at end of line
-    (re.compile(r"=\s*(-?\d+)\s*(?:[.\n,]|$)", re.MULTILINE), "assignment result"),
-    # Bare integer on its own line
-    (re.compile(r"^\s*(-?\d+)\s*$", re.MULTILINE), "bare integer on line"),
+    (re.compile(r"=\s*(-?\d+)\s*(?:[.\n,]|$)", re.MULTILINE),          "assignment result"),
+    (re.compile(r"^\s*(-?\d+)\s*$", re.MULTILINE),                     "bare integer on line"),
 ]
 
 
@@ -47,139 +52,171 @@ def _extract_integer(text: str) -> tuple[str | None, str]:
                 return val, f"extracted via: {label}"
             except ValueError:
                 continue
-        # Multiple matches = ambiguous, try next pattern
     return None, "no unambiguous integer found"
 
 
-def _parse_gold_int(gold: str) -> int | None:
-    """Parse gold answer like '[19]' or '19' or '[-5]' to int."""
-    g = gold.strip()
-    if g.startswith("[") and g.endswith("]"):
-        g = g[1:-1].strip()
-    g = g.strip("'\" ")
-    try:
-        return int(g)
-    except ValueError:
-        return None
-
-
-# ---------------------------------------------------------------------------
-# COMPARISON matching
-# ---------------------------------------------------------------------------
-
-_COMPARISON_PHRASES = [
-    "more common than",
-    "less common than",
-    "same frequency as",
-    "more common",
-    "less common",
-    "same frequency",
-]
-
-# Canonical forms — model may say these equivalents
-_ALIASES = {
-    "same frequency": ["same frequency", "equally common", "the same"],
-}
-
-
-def _parse_gold_phrase(gold: str) -> str | None:
-    """Parse gold like "['less common than']" → "less common than"."""
-    g = gold.strip()
-    if g.startswith("[") and g.endswith("]"):
-        g = g[1:-1].strip()
-    g = g.strip("'\" ")
-    return g.lower().strip() if g else None
-
-
-def _evaluate_comparison(model_output: str, gold: str) -> dict:
-    phrase = _parse_gold_phrase(gold)
-    if phrase is None:
+def _evaluate_numeric(model_output: str, gold: str) -> dict:
+    extracted, reason = _extract_integer(model_output)
+    if extracted is None:
         return {"score": 0.0, "extracted": "", "gold": gold,
-                "correct": False, "reason": "could not parse gold phrase"}
-
-    output_lower = model_output.lower()
-
-    # Check aliases first
-    aliases = _ALIASES.get(phrase, [phrase])
-    matched = any(alias in output_lower for alias in aliases)
-
-    # Also check if a longer phrase contains the gold phrase
-    # e.g. gold="more common", output has "more common than" — still correct
-    if not matched and phrase in output_lower:
-        matched = True
-
+                "correct": False, "reason": reason, "mode": "numeric"}
+    try:
+        pred_int = int(extracted)
+        g = _unwrap_gold(gold)
+        gold_int = int(g)
+    except ValueError as e:
+        return {"score": 0.0, "extracted": extracted, "gold": gold,
+                "correct": False, "reason": f"int parse failed: {e}", "mode": "numeric"}
+    correct = pred_int == gold_int
     return {
-        "score":     1.0 if matched else 0.0,
-        "extracted": phrase if matched else "",
-        "gold":      phrase,
-        "correct":   matched,
-        "reason":    f"phrase match: {'found' if matched else 'not found'} '{phrase}' in output",
+        "score": 1.0 if correct else 0.0,
+        "extracted": str(pred_int),
+        "gold": str(gold_int),
+        "correct": correct,
+        "reason": reason,
+        "mode": "numeric",
     }
 
 
 # ---------------------------------------------------------------------------
-# Auto-detect and dispatch
+# COMPARISON
 # ---------------------------------------------------------------------------
 
-def _is_comparison_gold(gold: str) -> bool:
-    """Return True if gold answer looks like a comparison phrase, not an integer."""
-    phrase = _parse_gold_phrase(gold)
-    if phrase is None:
-        return False
-    # If it's parseable as int, it's NUMERIC
+_COMPARISON_KEYWORDS = ["more common", "less common", "same frequency",
+                        "more frequent", "less frequent"]
+_ALIASES = {
+    "same frequency": ["same frequency", "equally common", "the same", "same frequency as"],
+}
+
+
+def _evaluate_comparison(model_output: str, gold: str) -> dict:
+    phrase = _unwrap_gold(gold).lower()
+    output_lower = model_output.lower()
+    aliases = _ALIASES.get(phrase, [phrase])
+    matched = any(alias in output_lower for alias in aliases)
+    return {
+        "score": 1.0 if matched else 0.0,
+        "extracted": phrase if matched else "",
+        "gold": phrase,
+        "correct": matched,
+        "reason": f"phrase match: {'found' if matched else 'not found'} '{phrase}'",
+        "mode": "comparison",
+    }
+
+
+# ---------------------------------------------------------------------------
+# TEMPORAL — exact match on date/period string
+# ---------------------------------------------------------------------------
+
+def _evaluate_temporal(model_output: str, gold: str) -> dict:
+    """
+    Gold is a date string like 'January 2021', 'March 2020', '2021-03', 'before', 'after'.
+    We do case-insensitive exact match on the unwrapped gold phrase.
+    Also accept if the gold phrase appears anywhere in the model output.
+    """
+    gold_phrase = _unwrap_gold(gold).lower().strip()
+    output_lower = model_output.lower().strip()
+
+    # Exact match or contained in output
+    matched = (gold_phrase == output_lower) or (gold_phrase in output_lower)
+
+    # Also try extracting via "Answer: X" pattern
+    if not matched:
+        m = re.search(r"\bAnswer\s*(?::|is)\s*(.+?)(?:\.|$)", model_output, re.IGNORECASE)
+        if m:
+            extracted = m.group(1).strip().lower()
+            matched = gold_phrase in extracted or extracted in gold_phrase
+
+    return {
+        "score": 1.0 if matched else 0.0,
+        "extracted": gold_phrase if matched else "",
+        "gold": gold_phrase,
+        "correct": matched,
+        "reason": f"temporal match: {'found' if matched else 'not found'} '{gold_phrase}'",
+        "mode": "temporal",
+    }
+
+
+# ---------------------------------------------------------------------------
+# LABEL — exact string match (e.g. "['abbreviation']", "['correct']")
+# ---------------------------------------------------------------------------
+
+def _evaluate_label(model_output: str, gold: str) -> dict:
+    """
+    Gold is a label string. Case-insensitive word-boundary match in model output.
+    Uses word boundaries to avoid 'correct' matching inside 'incorrect'.
+    """
+    gold_label = _unwrap_gold(gold).lower().strip()
+    output_lower = model_output.lower().strip()
+    # Exact match first, then word-boundary search to avoid substring false positives
+    matched = (gold_label == output_lower) or bool(
+        re.search(r'\b' + re.escape(gold_label) + r'\b', output_lower)
+    )
+    return {
+        "score": 1.0 if matched else 0.0,
+        "extracted": gold_label if matched else "",
+        "gold": gold_label,
+        "correct": matched,
+        "reason": f"label match: {'found' if matched else 'not found'} '{gold_label}'",
+        "mode": "label",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Auto-detect gold type and dispatch
+# ---------------------------------------------------------------------------
+
+def _detect_gold_type(gold: str) -> str:
+    """
+    Detect what kind of answer the gold is.
+    Returns: "numeric", "comparison", "temporal", "label"
+    """
+    phrase = _unwrap_gold(gold).lower().strip()
+
+    # Numeric: parseable as int
     try:
         int(phrase)
-        return False
+        return "numeric"
     except ValueError:
         pass
-    # If it contains a comparison keyword, it's COMPARISON
-    return any(kw in phrase for kw in ["common", "frequency", "more", "less", "same"])
+
+    # Comparison: contains comparison keywords
+    if any(kw in phrase for kw in ["more common", "less common", "same frequency",
+                                    "more frequent", "less frequent"]):
+        return "comparison"
+
+    # Temporal: contains month names, year patterns, or before/after
+    month_names = ["january", "february", "march", "april", "may", "june",
+                   "july", "august", "september", "october", "november", "december"]
+    if any(m in phrase for m in month_names):
+        return "temporal"
+    if re.search(r"\b\d{4}\b", phrase):   # contains a 4-digit year
+        return "temporal"
+    if phrase in ("before", "after"):
+        return "temporal"
+
+    # Default: label (exact string match)
+    return "label"
 
 
 def evaluate_oolong_response(model_response: str, gold_answer: str) -> dict:
     """
-    Evaluate a model response against gold answer.
-    Auto-detects NUMERIC vs COMPARISON based on gold format.
+    Evaluate a model response against a gold answer.
+    Auto-detects answer type from gold format.
 
-    Returns dict:
-        score      float   1.0 correct, 0.0 wrong
-        extracted  str     what was extracted from model output
-        gold       str     normalised gold value
-        correct    bool
-        reason     str     explanation
-        mode       str     "numeric" or "comparison"
+    Returns dict with keys:
+        score, extracted, gold, correct, reason, mode
     """
-    if _is_comparison_gold(gold_answer):
-        result = _evaluate_comparison(model_response, gold_answer)
-        result["mode"] = "comparison"
-        return result
+    gold_type = _detect_gold_type(gold_answer)
 
-    # NUMERIC mode
-    extracted, reason = _extract_integer(model_response)
-    if extracted is None:
-        return {"score": 0.0, "extracted": "", "gold": gold_answer,
-                "correct": False, "reason": reason, "mode": "numeric"}
-
-    try:
-        pred_int = int(extracted)
-        gold_int = _parse_gold_int(gold_answer)
-        if gold_int is None:
-            return {"score": 0.0, "extracted": extracted, "gold": gold_answer,
-                    "correct": False, "reason": f"could not parse gold as int: {gold_answer!r}",
-                    "mode": "numeric"}
-    except ValueError as e:
-        return {"score": 0.0, "extracted": extracted, "gold": gold_answer,
-                "correct": False, "reason": f"int parse failed: {e}", "mode": "numeric"}
-
-    correct = pred_int == gold_int
-    return {
-        "score":     1.0 if correct else 0.0,
-        "extracted": str(pred_int),
-        "gold":      str(gold_int),
-        "correct":   correct,
-        "reason":    reason,
-        "mode":      "numeric",
-    }
+    if gold_type == "numeric":
+        return _evaluate_numeric(model_response, gold_answer)
+    elif gold_type == "comparison":
+        return _evaluate_comparison(model_response, gold_answer)
+    elif gold_type == "temporal":
+        return _evaluate_temporal(model_response, gold_answer)
+    else:
+        return _evaluate_label(model_response, gold_answer)
 
 
 # ---------------------------------------------------------------------------
@@ -189,20 +226,29 @@ def evaluate_oolong_response(model_response: str, gold_answer: str) -> dict:
 if __name__ == "__main__":
     cases = [
         # NUMERIC
-        ("FINAL(42)",                            "[42]",                   True),
-        ("Answer: 17",                           "[17]",                   True),
-        ("19",                                   "[19]",                   True),
-        ("8",                                    "[8]",                    True),
-        ("Answer: 12327",                        "[12327]",                True),
-        ("The answer is -5.",                    "[-5]",                   True),
-        ("I think around 50",                    "[99]",                   False),
-        ("",                                     "[5]",                    False),
+        ("FINAL(42)",                            "[42]",                    True),
+        ("Answer: 17",                           "[17]",                    True),
+        ("19",                                   "[19]",                    True),
+        ("Answer: 12327",                        "[12327]",                 True),
+        ("The answer is -5.",                    "[-5]",                    True),
+        ("I think around 50",                    "[99]",                    False),
+        ("",                                     "[5]",                     False),
         # COMPARISON
-        ("Answer: Sports is less common than X", "['less common than']",   True),
-        ("Answer: X is more common than Y",      "['more common than']",   True),
-        ("negative is more common",              "['more common']",        True),
-        ("Answer: equally common",               "['same frequency']",     True),
-        ("Answer: less common",                  "['more common']",        False),
+        ("Sports is less common than Sci/Tech",  "['less common than']",    True),
+        ("X is more common than Y",              "['more common than']",    True),
+        ("negative is more common",              "['more common']",         True),
+        ("equally common",                       "['same frequency']",      True),
+        ("Answer: less common",                  "['more common']",         False),
+        # TEMPORAL
+        ("Answer: January 2021",                 "['January 2021']",        True),
+        ("January 2021",                         "['January 2021']",        True),
+        ("The answer is March 2020",             "['March 2020']",          True),
+        ("Answer: February 2019",                "['March 2020']",          False),
+        ("before",                               "['before']",              True),
+        # LABEL
+        ("Answer: abbreviation",                 "['abbreviation']",        True),
+        ("correct",                              "['correct']",             True),
+        ("incorrect",                            "['correct']",             False),
     ]
 
     print("Evaluator self-test:")
@@ -214,5 +260,5 @@ if __name__ == "__main__":
             all_pass = False
         status = "PASS" if ok else "FAIL"
         print(f"  [{status}] [{r['mode']:10s}] gold={gold:30s} → "
-              f"extracted={r['extracted']!r:15s} correct={r['correct']} | {r['reason']}")
+              f"extracted={r['extracted']!r:20s} correct={r['correct']} | {r['reason']}")
     print(f"\n{'All tests passed ✓' if all_pass else 'SOME TESTS FAILED ✗'}")
