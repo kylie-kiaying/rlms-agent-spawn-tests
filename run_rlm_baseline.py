@@ -66,19 +66,18 @@ The context contains data points in the format: || Label: X ||
 To compare which label is more common, count both using Python in the REPL:
 
 ```repl
-count_a = context.count('|| Label: LabelA ')
-count_b = context.count('|| Label: LabelB ')
-print(f"LabelA: {count_a}, LabelB: {count_b}")
-if count_a > count_b:
-    print("LabelA is more common than LabelB")
-elif count_b > count_a:
-    print("LabelB is more common than LabelA")
-else:
-    print("same frequency")
+count_positive = context.count('|| Label: positive ')
+count_negative = context.count('|| Label: negative ')
+print(count_positive, count_negative)
 ```
-Then call FINAL() with the result ("more common than", "less common than", or "same frequency").
 
-Do NOT guess. Count with Python, then compare.
+Then based on the printed numbers, call FINAL with the result:
+- If first count is higher: FINAL(more common than)
+- If second count is higher: FINAL(less common than)
+- If equal: FINAL(same frequency)
+
+Do NOT use FINAL(count_positive) or any variable name. FINAL() must contain the answer string.
+Do NOT guess. Count with Python first, then call FINAL with the comparison result.
 """
 
 # TEMPORAL: date-based questions — need to parse timestamps in the context
@@ -123,7 +122,7 @@ def _get_prompt(dataset_type: str, answer_types: list | None) -> str:
         t = answer_types[0]
         if "COMPARISON" in t:
             return COMPARISON_PROMPT
-        if "TEMPORAL" in t:
+        if "TEMPORAL" in t or "DATE" in t or "MONTH_YEAR" in t:
             return TEMPORAL_PROMPT
     # Default / NUMERIC / mixed
     return NUMERIC_PROMPT
@@ -134,8 +133,12 @@ def _log_dir(dataset_type: str, answer_types: list | None) -> str:
     if dataset_type == "hard":
         return "./logs/rlm_baseline_hard"
     if answer_types:
-        # e.g. "ANSWER_TYPE.COMPARISON" → "comparison"
-        suffix = "_".join(t.replace("ANSWER_TYPE.", "").lower() for t in sorted(answer_types))
+        # Normalise: DATE and MONTH_YEAR both map to "temporal" for log naming
+        def _normalise(t):
+            t = t.replace("ANSWER_TYPE.", "").lower()
+            return "temporal" if t in ("date", "month_year") else t
+        parts = list(dict.fromkeys(_normalise(t) for t in sorted(answer_types)))  # deduplicate
+        suffix = "_".join(parts)
     else:
         suffix = "numeric"
     return f"./logs/rlm_baseline_synth_{suffix}"
@@ -160,12 +163,18 @@ def run_rlm(
     os.makedirs(log_dir, exist_ok=True)
 
     prompt  = _get_prompt(dataset_type, answer_types)
-    samples = load_test_cases(
+    # Load more samples than needed so we can filter out huge contexts
+    samples_raw = load_test_cases(
         dataset_type=dataset_type,
-        num_samples=num_queries,
+        num_samples=num_queries * 3,  # load extra to account for filtering
         task_group=task_group,
         answer_types=answer_types,
     )
+    # Filter out contexts > 200k chars (1M+ token contexts crash RLM and plain LLM)
+    MAX_CONTEXT_CHARS = 200_000
+    samples = [s for s in samples_raw if len(s["context"]) <= MAX_CONTEXT_CHARS][:num_queries]
+    if len(samples) < num_queries:
+        print(f"[warning] Only {len(samples)} samples after filtering contexts > {MAX_CONTEXT_CHARS:,} chars")
 
     types_label = ", ".join(answer_types) if answer_types else "ANSWER_TYPE.NUMERIC"
     print(f"\n{'='*65}")

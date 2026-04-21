@@ -108,16 +108,54 @@ def _evaluate_comparison(model_output: str, gold: str) -> dict:
 # TEMPORAL — exact match on date/period string
 # ---------------------------------------------------------------------------
 
+def _parse_datetime_date_gold(gold: str) -> list[str] | None:
+    """
+    Parse "[datetime.date(2023, 6, 29)]" into multiple date format strings for matching.
+    Returns list of equivalent string representations, or None if not this format.
+    """
+    import calendar as _cal
+    m = re.search(r'datetime\.date\((\d+),\s*(\d+),\s*(\d+)\)', gold)
+    if not m:
+        return None
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    month_name = _cal.month_name[month]
+    return [
+        f"{month:02d}/{day:02d}/{year}",     # 06/29/2023
+        f"{year}-{month:02d}-{day:02d}",     # 2023-06-29
+        f"{month_name} {day}, {year}",        # June 29, 2023
+        f"{month_name} {day:02d}, {year}",   # June 29, 2023 (zero-padded)
+        f"{month_name[:3]} {day:02d}, {year}",  # Jun 29, 2023
+        f"{day:02d}/{month:02d}/{year}",     # 29/06/2023 (DD/MM)
+        f"{year}/{month:02d}/{day:02d}",     # 2023/06/29
+    ]
+
+
 def _evaluate_temporal(model_output: str, gold: str) -> dict:
     """
-    Gold is a date string like 'January 2021', 'March 2020', '2021-03', 'before', 'after'.
-    We do case-insensitive exact match on the unwrapped gold phrase.
-    Also accept if the gold phrase appears anywhere in the model output.
+    Gold is a date/period string. Handles two gold formats:
+      1. "['January 2021']"                   -> month/year string match
+      2. "[datetime.date(2023, 6, 29)]"       -> specific date, multiple format match
     """
-    gold_phrase = _unwrap_gold(gold).lower().strip()
     output_lower = model_output.lower().strip()
 
-    # Exact match or contained in output
+    # Check if gold is a datetime.date object repr
+    date_formats = _parse_datetime_date_gold(gold)
+    if date_formats is not None:
+        # Match any of the equivalent date formats in the model output
+        matched = any(fmt.lower() in output_lower for fmt in date_formats)
+        gold_display = date_formats[0]  # use MM/DD/YYYY as canonical display
+        return {
+            "score": 1.0 if matched else 0.0,
+            "extracted": gold_display if matched else "",
+            "gold": gold_display,
+            "correct": matched,
+            "reason": f"date match: {'found' if matched else 'not found'} '{gold_display}' (or equivalent)",
+            "mode": "temporal",
+        }
+
+    # Regular string gold (month/year or before/after)
+    gold_phrase = _unwrap_gold(gold).lower().strip()
+
     matched = (gold_phrase == output_lower) or (gold_phrase in output_lower)
 
     # Also try extracting via "Answer: X" pattern
@@ -171,6 +209,10 @@ def _detect_gold_type(gold: str) -> str:
     Detect what kind of answer the gold is.
     Returns: "numeric", "comparison", "temporal", "label"
     """
+    # datetime.date repr is always temporal
+    if "datetime.date(" in gold:
+        return "temporal"
+
     phrase = _unwrap_gold(gold).lower().strip()
 
     # Numeric: parseable as int

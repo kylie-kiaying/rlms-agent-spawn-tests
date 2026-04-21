@@ -54,7 +54,11 @@ def _log_dir(dataset_type: str, answer_types: list | None) -> str:
     if dataset_type == "hard":
         return "./logs/plain_llm_hard"
     if answer_types:
-        suffix = "_".join(t.replace("ANSWER_TYPE.", "").lower() for t in sorted(answer_types))
+        def _normalise(t):
+            t = t.replace("ANSWER_TYPE.", "").lower()
+            return "temporal" if t in ("date", "month_year") else t
+        parts = list(dict.fromkeys(_normalise(t) for t in sorted(answer_types)))  # deduplicate
+        suffix = "_".join(parts)
     else:
         suffix = "numeric"
     return f"./logs/plain_llm_synth_{suffix}"
@@ -80,12 +84,17 @@ def run_plain_llm(
     index_path = os.path.join(log_dir, "index.jsonl")
     os.makedirs(log_dir, exist_ok=True)
 
-    samples = load_test_cases(
+    samples_raw = load_test_cases(
         dataset_type=dataset_type,
-        num_samples=num_queries,
+        num_samples=num_queries * 3,
         answer_types=answer_types,
         task_group=task_group,
     )
+    # Filter out contexts > 200k chars to avoid "prompt too long" API errors
+    MAX_CONTEXT_CHARS = 200_000
+    samples = [s for s in samples_raw if len(s["context"]) <= MAX_CONTEXT_CHARS][:num_queries]
+    if len(samples) < num_queries:
+        print(f"[warning] Only {len(samples)} samples after filtering contexts > {MAX_CONTEXT_CHARS:,} chars")
 
     types_label = ", ".join(answer_types) if answer_types else "ANSWER_TYPE.NUMERIC"
     print(f"\n{'='*65}")
@@ -105,9 +114,11 @@ def run_plain_llm(
 
         t0 = time.perf_counter()
         try:
+            # Temporal tasks need more tokens — they require going through data chronologically
+            is_temporal = sample.get("task_type", "") == "temporal"
             response = client.messages.create(
                 model=MODEL_NAME,
-                max_tokens=256,
+                max_tokens=1024 if is_temporal else 256,
                 system=SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": user_message}],
             )

@@ -90,7 +90,7 @@ def _load_oolong_synth(
             "answer":      answer,
             "dataset":     f"oolong-synth/{group}",
             "answer_type": atype,
-            "task_type":   atype.replace("ANSWER_TYPE.", "").lower(),
+            "task_type":   ("temporal" if atype in ("ANSWER_TYPE.DATE", "ANSWER_TYPE.MONTH_YEAR") else atype.replace("ANSWER_TYPE.", "").lower()),
             "context_len": row.get("context_len", len(context)),
             "task_group":  group,
         })
