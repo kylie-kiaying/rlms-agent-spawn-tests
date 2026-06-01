@@ -33,56 +33,26 @@ load_dotenv(find_dotenv(), override=True)
 MODEL    = "claude-sonnet-4-6"
 REPO_PATH = "./repos/ansible__ansible"
 
-SYSTEM = RLM_SYSTEM_PROMPT + """
-INSTRUCTIONS FOR CODE LOCALIZATION:
-You are given a GitHub issue for the ansible/ansible repository.
-The repository is checked out at a fixed commit on disk.
-
-Your job: identify which file(s) need to be modified to fix this issue.
-
-Use the REPL to explore the codebase:
-
-```repl
-# List top-level structure
-import os
-dirs = os.listdir(repo_path)
-print(dirs)
-```
-
-```repl
-# Explore a subdirectory
-files = os.listdir(os.path.join(repo_path, 'lib/ansible/cli'))
-print(files)
-```
-
-```repl
-# Search for relevant code
-import subprocess
-result = subprocess.run(
-    ['grep', '-r', 'keyword', '--include=*.py', '-l', repo_path],
-    capture_output=True, text=True
+# RLM system prompt using original PROMPT_TASK + PROMPT_OUTPUT
+# Exactly matches his original prompt (before any changes) so results are comparable
+PROMPT_TASK = (
+    "Identify the repo-relative files that would need to be modified to implement the requested fix. "
+    "Include code, test, and documentation files when they would need edits. Do not edit files."
+    "Use the repository tools to inspect the codebase. Prefer exact existing file paths."
 )
-print(result.stdout[:2000])
-```
-
-```repl
-# Read a specific file
-with open(os.path.join(repo_path, 'lib/ansible/cli/galaxy.py')) as f:
-    content = f.read()
-print(content[:3000])
-```
-
-Once you have identified the files, output them as a Python list:
-FINAL(["lib/ansible/cli/galaxy.py", "lib/ansible/galaxy/api.py"])
-
-Rules:
-- Paths must be relative to the repo root (no leading ./ or /home/...)
-- Only include .py files or other source files, not test files
-- If unsure between 2 files, include both
-- Call FINAL() with a Python list of file paths as a string
-"""
-
-
+PROMPT_REPL = (
+    "\nYou have access to the repository via the REPL.\n"
+    "IMPORTANT: Your very first action must be to run this exact setup code:\n"
+    "    import os, subprocess\n"
+    "    repo_path = './repos/ansible__ansible'\n"
+    "Then use repo_path as the base path for all file operations.\n"
+)
+PROMPT_OUTPUT = (
+    "Your final answer must be a Python list of file paths:\n"
+    'FINAL(["path/to/file.py", "docs/docsite/rst/guide.rst"])\n'
+    "Use exact repo-relative paths. No leading ./ or absolute paths."
+)
+SYSTEM = RLM_SYSTEM_PROMPT + "\n\n" + PROMPT_TASK + PROMPT_REPL + "\n" + PROMPT_OUTPUT
 def extract_files_from_response(response: str) -> list[str]:
     """Extract file paths from RLM's FINAL() call or last list in response."""
     import re
@@ -144,7 +114,7 @@ def evaluate_localization(predicted: list[str], gold: list[str]) -> dict:
 
 
 def run(benchmark_path: str, difficulty: str | None = None,
-        n: int | None = None, model: str = MODEL):
+        n: int | None = None, model: str = MODEL, trial: int = 1):
 
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
@@ -166,7 +136,7 @@ def run(benchmark_path: str, difficulty: str | None = None,
     if n:
         instances = instances[:n]
 
-    log_dir = f"./logs/rlm_ansible"
+    log_dir = f"./logs/rlm_ansible_trial{trial}"
     os.makedirs(log_dir, exist_ok=True)
     index_path = os.path.join(log_dir, "index.jsonl")
 
@@ -190,9 +160,11 @@ def run(benchmark_path: str, difficulty: str | None = None,
 
         # Pass repo_path as a variable the model can use
         prompt_context = (
-            f"repo_path = {repr(REPO_PATH)}\n\n"
-            f"The repository is checked out at commit: {benchmark['fixed_commit']}\n"
-            f"Use repo_path as the base path for all file operations."
+            f"import os, subprocess\n"
+            f"repo_path = {repr(REPO_PATH)}\n"
+            f"print('Ready. repo_path =', repo_path)\n\n"
+            f"# Commit: {benchmark['fixed_commit']}\n"
+            f"# Use repo_path as the base path for all file operations."
         )
 
         rlm = RLM(
@@ -212,6 +184,10 @@ def run(benchmark_path: str, difficulty: str | None = None,
             )
             response = result.response
             cost = getattr(result.usage_summary, "total_cost", None) or 0.0
+            # Token tracking — sum across all RLM iterations
+            total_in  = getattr(result.usage_summary, "total_input_tokens",  0) or 0
+            total_out = getattr(result.usage_summary, "total_output_tokens", 0) or 0
+            total_tok = total_in + total_out
         except Exception as e:
             print(f"  ERROR: {e}")
             continue
@@ -227,7 +203,8 @@ def run(benchmark_path: str, difficulty: str | None = None,
               f"F1={eval_out['f1']:.2f} "
               f"| any_correct={eval_out['any_correct']} "
               f"| exact={eval_out['correct']}")
-        print(f"  Time: {elapsed:.1f}s  Cost: ${cost:.4f}")
+        print(f"  Tokens: {total_tok:,} ({total_in:,} in / {total_out:,} out)  "
+              f"Time: {elapsed:.1f}s  Cost: ${cost:.4f}")
 
         with open(index_path, "a") as f:
             json.dump({
@@ -242,27 +219,54 @@ def run(benchmark_path: str, difficulty: str | None = None,
                 "exact_match":  eval_out['correct'],
                 "elapsed_s":    elapsed,
                 "cost_usd":     cost,
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "total_tokens": total_tok,
                 "model":        model,
+                "trial":        trial,
             }, f)
             f.write("\n")
 
     # Summary
     if results:
-        avg_p  = sum(r['precision'] for r in results) / len(results)
-        avg_r  = sum(r['recall']    for r in results) / len(results)
-        avg_f1 = sum(r['f1']        for r in results) / len(results)
-        any_c  = sum(1 for r in results if r['any_correct'])
-        exact  = sum(1 for r in results if r['correct'])
+        n_res = len(results)
+
+        # Macro F1 — average of per-instance F1 scores
+        macro_p  = sum(r['precision'] for r in results) / n_res
+        macro_r  = sum(r['recall']    for r in results) / n_res
+        macro_f1 = sum(r['f1']        for r in results) / n_res
+
+        # Micro F1 — pool all TP/FP/FN then compute once (matches method)
+        total_tp   = sum(r['true_pos']            for r in results)
+        total_pred = sum(len(r['pred_files'])      for r in results)
+        total_gold = sum(len(r['gold_files'])      for r in results)
+        micro_p  = total_tp / total_pred if total_pred else 0.0
+        micro_r  = total_tp / total_gold if total_gold else 0.0
+        micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)
+                    if (micro_p + micro_r) else 0.0)
+
+        any_c = sum(1 for r in results if r['any_correct'])
+        exact = sum(1 for r in results if r['correct'])
+
+        easy = [r for r in results if r.get('difficulty') == 'easy']
+        hard = [r for r in results if r.get('difficulty') == 'hard']
 
         print(f"\n{'='*65}")
-        print(f"RESULTS ({len(results)} instances)")
-        print(f"  Avg Precision: {avg_p:.3f}")
-        print(f"  Avg Recall:    {avg_r:.3f}")
-        print(f"  Avg F1:        {avg_f1:.3f}")
-        print(f"  Any file correct: {any_c}/{len(results)} "
-              f"({100*any_c/len(results):.0f}%)")
-        print(f"  Exact match:      {exact}/{len(results)} "
-              f"({100*exact/len(results):.0f}%)")
+        print(f"RESULTS ({n_res} instances)")
+        print(f"  Macro F1:  {macro_f1:.3f}  (avg per-instance F1)")
+        print(f"  Micro F1:  {micro_f1:.3f}  (pooled TP/FP/FN)")
+        print(f"  Macro P/R: {macro_p:.3f} / {macro_r:.3f}")
+        print(f"  Micro P/R: {micro_p:.3f} / {micro_r:.3f}")
+        print(f"  All-gold:  {exact}/{n_res} ({100*exact/n_res:.0f}%)")
+        print(f"  Any correct: {any_c}/{n_res} ({100*any_c/n_res:.0f}%)")
+        if easy:
+            e_f1 = sum(r['f1'] for r in easy)/len(easy)
+            e_ex = sum(1 for r in easy if r['correct'])
+            print(f"  Easy — Macro F1: {e_f1:.3f}  All-gold: {e_ex}/{len(easy)}")
+        if hard:
+            h_f1 = sum(r['f1'] for r in hard)/len(hard)
+            h_ex = sum(1 for r in hard if r['correct'])
+            print(f"  Hard — Macro F1: {h_f1:.3f}  All-gold: {h_ex}/{len(hard)}")
         print(f"  Logs: {index_path}")
 
 
@@ -273,8 +277,11 @@ if __name__ == "__main__":
     p.add_argument("--n",    type=int, default=None,
                    help="Limit to first N instances")
     p.add_argument("--model", default=MODEL)
+    p.add_argument("--trial", type=int, default=1,
+                   help="Trial number — saves to separate log dir")
     args = p.parse_args()
     run(benchmark_path=args.benchmark,
         difficulty=args.difficulty,
         n=args.n,
-        model=args.model)
+        model=args.model,
+        trial=args.trial)
